@@ -16,6 +16,7 @@ import {
   X,
   ListOrdered,
   ClipboardList,
+  Code2,
 } from 'lucide-react';
 import {
   Issue,
@@ -31,7 +32,9 @@ import {
   CoreFunctionType,
   DEFAULT_CORE_FUNCTION,
   DEFAULT_MODULES_BY_CORE,
+  KeyDevItem,
 } from '@/types';
+import initialKeyDevSeed from '@/data/initialKeyDevItems.json';
 import dynamic from 'next/dynamic';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { collectSuggestedUpdaters } from '@/lib/timeline';
@@ -52,6 +55,9 @@ const IssueExplorerView = dynamic(() => import('@/components/IssueExplorerView')
 });
 const PriorityListView = dynamic(() => import('@/components/PriorityListView'), {
   loading: () => <TabLoadingFallback label="กำลังโหลดรายการแยกตาม Priority..." />,
+});
+const KeyDevTrackerView = dynamic(() => import('@/components/KeyDevTrackerView'), {
+  loading: () => <TabLoadingFallback label="กำลังโหลดรายการ Track Key Dev..." />,
 });
 const IssueModal = dynamic(() => import('@/components/IssueModal'));
 const IssueDetailModal = dynamic(() => import('@/components/IssueDetailModal'));
@@ -155,12 +161,40 @@ function writeLocalCoreOverride(logId: string, coreFunction: string) {
   }
 }
 
-type ActiveTab = 'dashboard' | 'explorer' | 'priority';
+type ActiveTab = 'dashboard' | 'explorer' | 'priority' | 'keydev';
+
+const KEY_DEV_CACHE_KEY = 'jiffy_key_dev_items_v1';
+
+function readKeyDevCache(): KeyDevItem[] {
+  if (typeof window === 'undefined') return initialKeyDevSeed as KeyDevItem[];
+  try {
+    const raw = localStorage.getItem(KEY_DEV_CACHE_KEY);
+    if (!raw) return initialKeyDevSeed as KeyDevItem[];
+    const parsed = JSON.parse(raw) as KeyDevItem[];
+    if (!Array.isArray(parsed) || parsed.length === 0) return initialKeyDevSeed as KeyDevItem[];
+    return parsed;
+  } catch {
+    return initialKeyDevSeed as KeyDevItem[];
+  }
+}
+
+function writeKeyDevCache(items: KeyDevItem[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(KEY_DEV_CACHE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export default function HomePage() {
   const [issues, setIssues] = useState<Issue[]>([]);
   const [modules, setModules] = useState<SystemModule[]>(DEFAULT_MODULES);
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>(DEFAULT_TEAM);
+  const [keyDevItems, setKeyDevItems] = useState<KeyDevItem[]>(
+    () => initialKeyDevSeed as KeyDevItem[]
+  );
+  const [needsKeyDevDbTable, setNeedsKeyDevDbTable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
 
@@ -369,6 +403,106 @@ export default function HomePage() {
     }
   }, [mergeModulesWithDefaults, normalizeIssueRows]);
 
+  // Load Key Dev items from Supabase (with automatic seed & localStorage fallback)
+  const fetchKeyDevItems = useCallback(async () => {
+    const localItems = readKeyDevCache();
+    setKeyDevItems(localItems);
+
+    if (!isSupabaseConfigured) return;
+
+    try {
+      const { data, error } = await supabase
+        .from('key_dev_items')
+        .select('*')
+        .order('item_no', { ascending: true })
+        .order('step_order', { ascending: true });
+
+      if (error) {
+        setNeedsKeyDevDbTable(true);
+        return;
+      }
+
+      setNeedsKeyDevDbTable(false);
+      if (data && data.length > 0) {
+        setKeyDevItems(data as KeyDevItem[]);
+        writeKeyDevCache(data as KeyDevItem[]);
+      } else {
+        // Table exists but empty -> auto-seed the 75 items from Excel
+        const seedRows = (initialKeyDevSeed as KeyDevItem[]).map((item) => ({
+          ...item,
+          updated_at: new Date().toISOString(),
+        }));
+        const { error: insertErr } = await supabase.from('key_dev_items').upsert(seedRows);
+        if (!insertErr) {
+          setKeyDevItems(seedRows);
+          writeKeyDevCache(seedRows);
+        }
+      }
+    } catch {
+      setNeedsKeyDevDbTable(true);
+    }
+  }, []);
+
+  const handleUpdateKeyDevItem = async (id: string, patch: Partial<KeyDevItem>) => {
+    const updatedAt = new Date().toISOString();
+    setKeyDevItems((prev) => {
+      const next = prev.map((it) =>
+        it.id === id ? { ...it, ...patch, updated_at: updatedAt } : it
+      );
+      writeKeyDevCache(next);
+      return next;
+    });
+
+    if (isSupabaseConfigured && !needsKeyDevDbTable) {
+      await supabase
+        .from('key_dev_items')
+        .update({ ...patch, updated_at: updatedAt })
+        .eq('id', id);
+    }
+  };
+
+  const handleAddKeyDevItem = async (newItem: Omit<KeyDevItem, 'id' | 'updated_at'>) => {
+    const id = `kd-${Date.now()}`;
+    const created: KeyDevItem = {
+      ...newItem,
+      id,
+      updated_at: new Date().toISOString(),
+    };
+
+    setKeyDevItems((prev) => {
+      const next = [...prev, created];
+      writeKeyDevCache(next);
+      return next;
+    });
+
+    if (isSupabaseConfigured && !needsKeyDevDbTable) {
+      await supabase.from('key_dev_items').insert(created);
+    }
+  };
+
+  const handleDeleteKeyDevItem = async (id: string) => {
+    setKeyDevItems((prev) => {
+      const next = prev.filter((it) => it.id !== id);
+      writeKeyDevCache(next);
+      return next;
+    });
+
+    if (isSupabaseConfigured && !needsKeyDevDbTable) {
+      await supabase.from('key_dev_items').delete().eq('id', id);
+    }
+  };
+
+  const handleSyncKeyDevSeedToDb = async () => {
+    if (!isSupabaseConfigured) return;
+    const { error } = await supabase.from('key_dev_items').upsert(keyDevItems);
+    if (error) {
+      alert('ยังไม่สามารถ Sync ลง Supabase ได้ (กรุณารัน SQL สร้างตาราง key_dev_items ก่อน): ' + error.message);
+    } else {
+      setNeedsKeyDevDbTable(false);
+      alert('ซิงค์ข้อมูล Key Dev ทั้งหมดขึ้นฐานข้อมูล Supabase เรียบร้อยแล้ว!');
+    }
+  };
+
   useEffect(() => {
     // Hydrate cached snapshot immediately for instant repeat-visit paint while Supabase revalidates
     const cached = readSnapshotCache();
@@ -378,7 +512,8 @@ export default function HomePage() {
       if (cached.teamMembers?.length) setTeamMembers(cached.teamMembers);
     }
     fetchData();
-  }, [fetchData]);
+    void fetchKeyDevItems();
+  }, [fetchData, fetchKeyDevItems]);
 
   // Quietly warm lazy-loaded tabs/modals during browser idle time after initial dashboard renders
   useEffect(() => {
@@ -1147,6 +1282,19 @@ export default function HomePage() {
                 <span className="sm:hidden">แยก Priority</span>
                 <span className="text-[11px] opacity-85">({issues.length})</span>
               </button>
+
+              <button
+                onClick={() => setActiveTab('keydev')}
+                className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-3.5 py-1.5 rounded-lg text-xs sm:text-sm whitespace-nowrap transition-all ${
+                  activeTab === 'keydev'
+                    ? 'bg-[#FFCB06] text-[#0C2553] font-bold shadow-sm'
+                    : 'text-blue-100 hover:text-white hover:bg-white/10 font-medium'
+                }`}
+              >
+                <Code2 className="w-4 h-4 shrink-0" />
+                <span>Track Key Dev</span>
+                <span className="text-[11px] opacity-85">({keyDevItems.length})</span>
+              </button>
             </div>
 
             {/* Quick Export & Refresh */}
@@ -1367,6 +1515,18 @@ export default function HomePage() {
               openCreateModal(presetCore, presetModule, presetPriority)
             }
             onExportExcel={handleExportExcel}
+          />
+        )}
+
+        {/* TAB 4: KEY DEV ITEMS & NEXT ACTIONS TRACKER */}
+        {activeTab === 'keydev' && (
+          <KeyDevTrackerView
+            items={keyDevItems}
+            needsDbTable={needsKeyDevDbTable}
+            onUpdateItem={handleUpdateKeyDevItem}
+            onAddItem={handleAddKeyDevItem}
+            onDeleteItem={handleDeleteKeyDevItem}
+            onSyncSeedToDb={handleSyncKeyDevSeedToDb}
           />
         )}
       </main>

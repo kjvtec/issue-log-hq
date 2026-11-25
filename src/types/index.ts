@@ -202,3 +202,39 @@ export interface IssueFilter {
   module: string;
   raise_by: string;
 }
+
+export type KeyDevStatusType =
+  | 'Not Started'
+  | 'In Progress'
+  | 'Testing / UAT'
+  | 'Completed'
+  | 'Blocked';
+
+export const KEY_DEV_STATUSES: KeyDevStatusType[] = [
+  'Not Started',
+  'In Progress',
+  'Testing / UAT',
+  'Completed',
+  'Blocked',
+];
+
+export const KEY_DEV_APPS = ['HQ', 'POS', 'HHT', 'E-Invoice'] as const;
+export type KeyDevAppType = (typeof KEY_DEV_APPS)[number] | string;
+
+export const KEY_DEV_SOURCES = ['NEW', 'Existing', 'ThaiBev', 'PTTOR', 'Thai Food'] as const;
+
+export interface KeyDevItem {
+  id: string;
+  item_no: number;
+  step_order: number;
+  app: string;
+  function_name: string;
+  app_source: string;
+  next_action: string;
+  status: KeyDevStatusType | string;
+  target_date: string; // 'YYYY-MM-DD' or 'TBD'
+  pic: string;
+  remark: string;
+  updated_at?: string;
+}
+
