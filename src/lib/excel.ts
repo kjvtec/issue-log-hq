@@ -60,26 +60,40 @@ function formatInternalLocation(sheetName: string, cellRef = 'A1'): string {
   return `'${sheetName.replace(/'/g, "''")}'!${cellRef}`;
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /**
  * ExcelJS writes BOTH `r:id` (with an External relationship in `.rels`) AND `location`
- * for internal worksheet hyperlinks. Google Sheets treats any hyperlink with an External
- * `r:id` as a broken external URL instead of an internal sheet jump, and Excel may warn.
+ * for internal worksheet hyperlinks, and omits the OOXML `display` attribute.
+ * Google Sheets treats any hyperlink with an External `r:id` as a broken external URL,
+ * and falls back to showing `#gid=...` when `display` is missing.
  *
- * Per ECMA-376 (§18.3.1.47), an internal workbook link must use `location="..."` WITHOUT
- * `r:id` and WITHOUT an External relationship entry in `_rels/sheetN.xml.rels`.
+ * Per ECMA-376 (§18.3.1.47), an internal workbook link must use `location="..."` (plus
+ * `display="..."`) WITHOUT `r:id` and WITHOUT an External relationship entry in `_rels`.
  * This post-processor cleans internal `<hyperlink>` elements so both Microsoft Excel
  * and Google Sheets natively resolve every sheet-to-sheet link cleanly.
  */
-function fixInternalHyperlinksInXlsx(xlsxBytes: Uint8Array): Uint8Array {
+function fixInternalHyperlinksInXlsx(
+  xlsxBytes: Uint8Array,
+  hyperlinkDisplayBySheet: Map<number, Map<string, string>>
+): Uint8Array {
   const unzipped = unzipSync(xlsxBytes);
   const decoder = new TextDecoder('utf-8');
   const encoder = new TextEncoder();
 
   for (const path of Object.keys(unzipped)) {
-    const match = path.match(/^xl\/worksheets\/(sheet\d+\.xml)$/);
+    const match = path.match(/^xl\/worksheets\/(sheet(\d+)\.xml)$/);
     if (!match) continue;
 
     const sheetFileName = match[1];
+    const sheetIndex = parseInt(match[2], 10);
+    const displayMap = hyperlinkDisplayBySheet.get(sheetIndex);
     const originalXml = decoder.decode(unzipped[path]);
     if (!originalXml.includes('<hyperlink ')) continue;
 
@@ -92,10 +106,17 @@ function fixInternalHyperlinksInXlsx(xlsxBytes: Uint8Array): Uint8Array {
       if (ridMatch) {
         internalRids.add(ridMatch[1]);
       }
-      // Remove r:id and strip any leading '#' inside location if present
-      return tag
+      const refMatch = tag.match(/\bref="([^"]+)"/);
+      const displayText = refMatch ? displayMap?.get(refMatch[1]) : undefined;
+
+      let cleaned = tag
         .replace(/\s+r:id="[^"]*"/, '')
         .replace(/\blocation="#([^"]*)"/, 'location="$1"');
+
+      if (displayText && !/\bdisplay="/.test(cleaned)) {
+        cleaned = cleaned.replace(/\/>$/, ` display="${escapeXmlAttr(displayText)}"/>`);
+      }
+      return cleaned;
     });
 
     if (updatedXml !== originalXml) {
@@ -359,6 +380,9 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
 
   const usedSheetNames = new Set<string>(['index']);
   const issueSheetNames = new Map<string, string>();
+  const hyperlinkDisplayBySheet = new Map<number, Map<string, string>>();
+  const indexHyperlinkDisplays = new Map<string, string>();
+  hyperlinkDisplayBySheet.set(1, indexHyperlinkDisplays);
   sortedIssues.forEach((issue, idx) => {
     const rawName = issue.log_id || `ISSUE_${idx + 1}`;
     const safeName = sanitizeSheetName(rawName, usedSheetNames);
@@ -403,7 +427,7 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
 
   indexSheet.mergeCells('A2:P2');
   const subTitleCell = indexSheet.getCell('A2');
-  subTitleCell.value = `VTec Pos Retail • Jiffy Project | วันที่ออกรายงาน: ${new Date().toLocaleString('th-TH')} | จำนวนทั้งหมด ${sortedIssues.length} รายการ (คลิกที่รหัส Log ID หรือ "เปิดดูชีท →" เพื่อข้ามไปยังหน้ารายละเอียดและรูปประกอบ)`;
+  subTitleCell.value = `VTec Pos Retail • Jiffy Project | วันที่ออกรายงาน: ${new Date().toLocaleString('th-TH')} | จำนวนทั้งหมด ${sortedIssues.length} รายการ (คลิกที่ลิงก์คอลัมน์ "เปิดหน้าชีท" ด้านขวาเพื่อข้ามไปยังหน้ารายละเอียดและรูปประกอบ)`;
   subTitleCell.font = { name: 'Tahoma', size: 10, color: { argb: 'FFE0E7FF' } };
   subTitleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF312E81' } };
   subTitleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -575,13 +599,11 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
     const statusStyle = getStatusColors(issue.status);
 
     const sheetTarget = formatInternalLocation(sheetName, 'A1');
+    const openLinkLabel = `เปิด ${sheetName} →`;
 
     row.getCell(1).value = idx + 1;
-    row.getCell(2).value = {
-      text: issue.log_id,
-      hyperlink: sheetTarget,
-      tooltip: `เปิดดูรายละเอียด ${issue.log_id}`,
-    };
+    // Keep Log ID as plain bold text so Issue Log No. always displays cleanly in both Excel & Google Sheets
+    row.getCell(2).value = issue.log_id;
     row.getCell(3).value = coreFn;
     row.getCell(4).value = issue.module;
     row.getCell(5).value = issue.priority;
@@ -596,10 +618,11 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
     row.getCell(14).value = issue.remark || '-';
     row.getCell(15).value = imgCount > 0 ? `${imgCount} รูป` : '-';
     row.getCell(16).value = {
-      text: `เปิด ${sheetName} →`,
+      text: openLinkLabel,
       hyperlink: sheetTarget,
       tooltip: `ข้ามไปยังชีท ${sheetName}`,
     };
+    indexHyperlinkDisplays.set(`P${rowIdx}`, openLinkLabel);
 
     row.height = Math.max(
       estimateRowHeight(issue.details, 40, 26),
@@ -621,7 +644,10 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
       // Specific cell alignments and highlights
       if (c === 1 || c === 6 || c === 8 || c === 9 || c === 12 || c === 13 || c === 15) {
         cell.alignment = { vertical: 'top', horizontal: 'center', wrapText: true };
-      } else if (c === 2 || c === 16) {
+      } else if (c === 2) {
+        cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF0C2553' } };
+        cell.alignment = { vertical: 'top', horizontal: 'center' };
+      } else if (c === 16) {
         cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF4338CA' }, underline: true };
         cell.alignment = { vertical: 'top', horizontal: 'center' };
       } else if (c === 5) {
@@ -665,12 +691,14 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
 
     // Row 1: Navigation Back to Index
     ws.mergeCells('A1:D1');
+    const backLabel = '← กลับหน้าสรุป (Index)';
     const backCell = ws.getCell('A1');
     backCell.value = {
-      text: '← กลับหน้าสรุป (Index)',
+      text: backLabel,
       hyperlink: formatInternalLocation('Index', 'A1'),
       tooltip: 'กลับไปหน้าสรุป (Index)',
     };
+    hyperlinkDisplayBySheet.set(i + 2, new Map([['A1', backLabel]]));
     backCell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF4338CA' }, underline: true };
     backCell.alignment = { vertical: 'middle', horizontal: 'left' };
 
@@ -861,7 +889,7 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
 
   // Generate buffer, clean internal OOXML hyperlinks for Excel + Google Sheets, and trigger download
   const rawBuffer = await workbook.xlsx.writeBuffer();
-  const fixedBytes = fixInternalHyperlinksInXlsx(new Uint8Array(rawBuffer));
+  const fixedBytes = fixInternalHyperlinksInXlsx(new Uint8Array(rawBuffer), hyperlinkDisplayBySheet);
   const outArrayBuffer = fixedBytes.buffer.slice(
     fixedBytes.byteOffset,
     fixedBytes.byteOffset + fixedBytes.byteLength
