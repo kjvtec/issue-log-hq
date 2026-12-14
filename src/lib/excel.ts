@@ -1,3 +1,4 @@
+import { unzipSync, zipSync, type Zippable } from 'fflate';
 import {
   CORE_FUNCTIONS,
   CORE_FUNCTION_META,
@@ -48,6 +49,88 @@ function sanitizeSheetName(raw: string, usedNames: Set<string>): string {
   }
   usedNames.add(candidate.toLowerCase());
   return candidate;
+}
+
+function formatInternalLocation(sheetName: string, cellRef = 'A1'): string {
+  const isSimpleIdentifier =
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(sheetName) && !/^[A-Za-z]{1,3}\d+$/i.test(sheetName);
+  if (isSimpleIdentifier) {
+    return `${sheetName}!${cellRef}`;
+  }
+  return `'${sheetName.replace(/'/g, "''")}'!${cellRef}`;
+}
+
+/**
+ * ExcelJS writes BOTH `r:id` (with an External relationship in `.rels`) AND `location`
+ * for internal worksheet hyperlinks. Google Sheets treats any hyperlink with an External
+ * `r:id` as a broken external URL instead of an internal sheet jump, and Excel may warn.
+ *
+ * Per ECMA-376 (§18.3.1.47), an internal workbook link must use `location="..."` WITHOUT
+ * `r:id` and WITHOUT an External relationship entry in `_rels/sheetN.xml.rels`.
+ * This post-processor cleans internal `<hyperlink>` elements so both Microsoft Excel
+ * and Google Sheets natively resolve every sheet-to-sheet link cleanly.
+ */
+function fixInternalHyperlinksInXlsx(xlsxBytes: Uint8Array): Uint8Array {
+  const unzipped = unzipSync(xlsxBytes);
+  const decoder = new TextDecoder('utf-8');
+  const encoder = new TextEncoder();
+
+  for (const path of Object.keys(unzipped)) {
+    const match = path.match(/^xl\/worksheets\/(sheet\d+\.xml)$/);
+    if (!match) continue;
+
+    const sheetFileName = match[1];
+    const originalXml = decoder.decode(unzipped[path]);
+    if (!originalXml.includes('<hyperlink ')) continue;
+
+    const internalRids = new Set<string>();
+    const updatedXml = originalXml.replace(/<hyperlink\b[^>]*\/>/g, (tag) => {
+      if (!/\blocation="[^"]*"/.test(tag)) {
+        return tag; // External hyperlink — leave untouched
+      }
+      const ridMatch = tag.match(/\br:id="([^"]+)"/);
+      if (ridMatch) {
+        internalRids.add(ridMatch[1]);
+      }
+      // Remove r:id and strip any leading '#' inside location if present
+      return tag
+        .replace(/\s+r:id="[^"]*"/, '')
+        .replace(/\blocation="#([^"]*)"/, 'location="$1"');
+    });
+
+    if (updatedXml !== originalXml) {
+      unzipped[path] = encoder.encode(updatedXml);
+    }
+
+    if (internalRids.size > 0) {
+      const relsPath = `xl/worksheets/_rels/${sheetFileName}.rels`;
+      if (unzipped[relsPath]) {
+        const originalRels = decoder.decode(unzipped[relsPath]);
+        const updatedRels = originalRels.replace(/<Relationship\b[^>]*\/>/g, (relTag) => {
+          const idMatch = relTag.match(/\bId="([^"]+)"/);
+          if (idMatch && internalRids.has(idMatch[1])) {
+            return '';
+          }
+          return relTag;
+        });
+
+        if (!/<Relationship\b/.test(updatedRels)) {
+          delete unzipped[relsPath];
+        } else if (updatedRels !== originalRels) {
+          unzipped[relsPath] = encoder.encode(updatedRels);
+        }
+      }
+    }
+  }
+
+  const zipInput: Zippable = {};
+  for (const [path, data] of Object.entries(unzipped)) {
+    // Media images are already compressed (PNG/JPEG); skip re-compression for speed
+    const isMedia = path.startsWith('xl/media/');
+    zipInput[path] = [data, { level: isMedia ? 0 : 6 }];
+  }
+
+  return zipSync(zipInput);
 }
 
 function parseIssueNumber(logId: string): number {
@@ -491,10 +574,13 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
     const priorityStyle = getPriorityColors(issue.priority);
     const statusStyle = getStatusColors(issue.status);
 
+    const sheetTarget = formatInternalLocation(sheetName, 'A1');
+
     row.getCell(1).value = idx + 1;
     row.getCell(2).value = {
-      formula: `HYPERLINK("#'${sheetName}'!A1","${issue.log_id.replace(/"/g, '""')}")`,
-      result: issue.log_id,
+      text: issue.log_id,
+      hyperlink: sheetTarget,
+      tooltip: `เปิดดูรายละเอียด ${issue.log_id}`,
     };
     row.getCell(3).value = coreFn;
     row.getCell(4).value = issue.module;
@@ -510,8 +596,9 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
     row.getCell(14).value = issue.remark || '-';
     row.getCell(15).value = imgCount > 0 ? `${imgCount} รูป` : '-';
     row.getCell(16).value = {
-      formula: `HYPERLINK("#'${sheetName}'!A1","เปิด ${sheetName.replace(/"/g, '""')} →")`,
-      result: `เปิด ${sheetName} →`,
+      text: `เปิด ${sheetName} →`,
+      hyperlink: sheetTarget,
+      tooltip: `ข้ามไปยังชีท ${sheetName}`,
     };
 
     row.height = Math.max(
@@ -580,8 +667,9 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
     ws.mergeCells('A1:D1');
     const backCell = ws.getCell('A1');
     backCell.value = {
-      formula: `HYPERLINK("#'Index'!A1","← กลับหน้าสรุป (Index)")`,
-      result: '← กลับหน้าสรุป (Index)',
+      text: '← กลับหน้าสรุป (Index)',
+      hyperlink: formatInternalLocation('Index', 'A1'),
+      tooltip: 'กลับไปหน้าสรุป (Index)',
     };
     backCell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF4338CA' }, underline: true };
     backCell.alignment = { vertical: 'middle', horizontal: 'left' };
@@ -771,9 +859,14 @@ export async function exportIssuesToExcel(issues: Issue[], options: ExcelExportO
     message: 'กำลังสร้างไฟล์ Excel สำหรับดาวน์โหลด...',
   });
 
-  // Generate buffer and trigger download in browser
-  const outBuffer = await workbook.xlsx.writeBuffer();
-  const blob = new Blob([outBuffer], {
+  // Generate buffer, clean internal OOXML hyperlinks for Excel + Google Sheets, and trigger download
+  const rawBuffer = await workbook.xlsx.writeBuffer();
+  const fixedBytes = fixInternalHyperlinksInXlsx(new Uint8Array(rawBuffer));
+  const outArrayBuffer = fixedBytes.buffer.slice(
+    fixedBytes.byteOffset,
+    fixedBytes.byteOffset + fixedBytes.byteLength
+  ) as ArrayBuffer;
+  const blob = new Blob([outArrayBuffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
   const blobUrl = URL.createObjectURL(blob);
